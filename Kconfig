@@ -1,0 +1,5 @@
+config LCD_DRIVER
+    tristate "Support for i2c lcd display"
+    depends on I2C
+    help
+      This is my lcd driver

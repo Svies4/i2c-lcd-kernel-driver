@@ -1,0 +1,1 @@
+obj-$(CONFIG_LCD_DRIVER) += lcd_driver.o
