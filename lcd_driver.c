@@ -288,8 +288,6 @@ static ssize_t lcd_cols_store(struct device *dev, struct device_attribute *attr,
     lcd_page_size = lcd_cols * lcd_rows;
     
     lcd_clear();
-    //memset(data_buffer, 0, sizeof(data_buffer));
-    //pages = 0;
 	pages = ((strlen(data_buffer) + (lcd_page_size - 1))/ lcd_page_size);
     current_page = 0;
     mutex_unlock(&state_mutex);
@@ -318,8 +316,6 @@ static ssize_t lcd_rows_store(struct device *dev, struct device_attribute *attr,
     lcd_page_size = lcd_cols * lcd_rows;
     
     lcd_clear();
-    //memset(data_buffer, 0, sizeof(data_buffer));
-    //pages = 0;
 	pages = ((strlen(data_buffer) + (lcd_page_size - 1))/ lcd_page_size);
     current_page = 0;
     mutex_unlock(&state_mutex);
@@ -477,19 +473,23 @@ free_devnr:
 
 static int remove(struct i2c_client *client)
 {
-	lcd_info("Remove called\n");
-	cancel_delayed_work_sync(&lcd_work);
-	lcd_clear();
+    lcd_info("Remove called\n");
 
-	device_remove_file(lcd_device_node, &dev_attr_lcd_cols);
+    device_remove_file(lcd_device_node, &dev_attr_lcd_cols);
     device_remove_file(lcd_device_node, &dev_attr_lcd_rows);
+    device_destroy(my_class, dev_nr);
+    class_destroy(my_class);
+    cdev_del(&my_cdev);
 
-	device_destroy(my_class, dev_nr);
-	class_destroy(my_class);
-	cdev_del(&my_cdev);
-	unregister_chrdev_region(dev_nr, 1);
+    cancel_delayed_work_sync(&lcd_work);
 
-	return 0;
+    mutex_lock(&state_mutex);
+    lcd_clear();
+    lcd_client = NULL;
+    mutex_unlock(&state_mutex);
+
+    unregister_chrdev_region(dev_nr, 1);
+    return 0;
 }
 
 static const struct of_device_id lcd_matches[] = {
