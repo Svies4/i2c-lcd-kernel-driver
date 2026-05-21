@@ -131,7 +131,7 @@ static void lcd_init(void){
     lcd_send_byte(LCD_CMD_DISPLAY_ON, LCD_MODE_CMD);
     lcd_send_byte(LCD_CMD_ENTRY_MODE, LCD_MODE_CMD);
     lcd_send_byte(LCD_CMD_CLEAR, LCD_MODE_CMD);
-    usleep_range(2000, 3000); 
+    usleep_range(2000, 3000);
 }
 
 static void lcd_clear(void)
@@ -262,14 +262,14 @@ static ssize_t lcd_cols_show(struct device *dev, struct device_attribute *attr, 
 
 static ssize_t lcd_cols_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
     int val;
-    if (kstrtoint(buf, 10, &val) < 0 || val <= 0 || val > MAX_LCD_COLS)
-        return -EINVAL;
 
+    if (kstrtoint(buf, 10, &val) < 0 || val <= 0 || val > MAX_LCD_COLS) return -EINVAL;
+
+	cancel_delayed_work_sync(&lcd_work);
     mutex_lock(&state_mutex);
     lcd_cols = val;
     lcd_page_size = lcd_cols * lcd_rows;
     
-    cancel_delayed_work_sync(&lcd_work);
     lcd_clear();
     memset(data_buffer, 0, sizeof(data_buffer));
     pages = 0;
@@ -287,14 +287,14 @@ static ssize_t lcd_rows_show(struct device *dev, struct device_attribute *attr, 
 
 static ssize_t lcd_rows_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
     int val;
-    if (kstrtoint(buf, 10, &val) < 0 || val <= 0 || val > MAX_LCD_ROWS) 
-        return -EINVAL;
 
+    if (kstrtoint(buf, 10, &val) < 0 || val <= 0 || val > MAX_LCD_ROWS) return -EINVAL;
+
+	cancel_delayed_work_sync(&lcd_work);
     mutex_lock(&state_mutex);
     lcd_rows = val;
     lcd_page_size = lcd_cols * lcd_rows;
     
-    cancel_delayed_work_sync(&lcd_work);
     lcd_clear();
     memset(data_buffer, 0, sizeof(data_buffer));
     pages = 0;
@@ -354,7 +354,7 @@ static ssize_t write(struct file *file, const char __user *buf, size_t count,
 	} else if (strncmp(kbuf, "clear", 5) == 0) {
 		lcd_clear();
 	} else if (strncmp(kbuf, "show_page:", 10) == 0) {
-        if (kstrtoint(kbuf + 10, 11, &val) < 0 || val < 0 || val >= pages) {
+        if (kstrtoint(kbuf + 10, 10, &val) < 0 || val < 0 || val >= pages) {
 			pr_err("LCD_DRIVER: Invalid page value\n");
 			retval = -EINVAL;
 			goto unlock;
@@ -413,7 +413,6 @@ static int probe(struct i2c_client *client, const struct i2c_device_id *id)
     if (device_create_file(lcd_device_node, &dev_attr_lcd_cols) ||
         device_create_file(lcd_device_node, &dev_attr_lcd_rows)) {
         pr_err("LCD_DRIVER - Failed to create sysfs attributes\n");
-        device_destroy(my_class, dev_nr);
         status = -EFAULT;
         goto delete_sysfs_files;
     }
@@ -432,6 +431,7 @@ static int probe(struct i2c_client *client, const struct i2c_device_id *id)
 delete_sysfs_files:
 	device_remove_file(lcd_device_node, &dev_attr_lcd_cols);
     device_remove_file(lcd_device_node, &dev_attr_lcd_rows);
+	device_destroy(my_class, dev_nr);
 delete_class:
 	class_destroy(my_class);
 delete_cdev:
