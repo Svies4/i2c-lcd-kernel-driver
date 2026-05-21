@@ -15,6 +15,8 @@
 #include <linux/delay.h>
 #include <linux/workqueue.h>
 #include <linux/jiffies.h>
+#include <linux/slab.h>
+#include <linux/string.h>
 
 #define LCD_BACKLIGHT_ON  0x08   //Backlight on
 #define LCD_BACKLIGHT_OFF 0x00   //Backlight off
@@ -90,6 +92,9 @@ static void lcd_backlight_off(void){
     }
 }
 
+/*
+ Sends 4bit data packet to lcd
+*/
 static void lcd_send_nibble(unsigned char nibble, unsigned char mode)
 {
     unsigned char pin_state = nibble | mode | backlight; 
@@ -102,23 +107,28 @@ static void lcd_send_nibble(unsigned char nibble, unsigned char mode)
 
 	ret = i2c_master_send(lcd_client, &pulse_high, 1);
 	if (ret < 0){
-		pr_err("LCD_DRIVER: Failed to send I2C command\n");
+		pr_err_ratelimited("LCD_DRIVER: Failed to send I2C command\n");
 	}
     udelay(1);
     
-    
 	ret = i2c_master_send(lcd_client, &pulse_low, 1);
 	if (ret < 0){
-		pr_err("LCD_DRIVER: Failed to send I2C command\n");
+		pr_err_ratelimited("LCD_DRIVER: Failed to send I2C command\n");
 	}
     usleep_range(50, 100);
 }
 
+/*
+ Sends single character to lcd
+*/
 static void lcd_send_byte(unsigned char val, unsigned char mode) {
     lcd_send_nibble(val & 0xF0, mode);
     lcd_send_nibble((val << 4) & 0xF0, mode);
 }
 
+/*
+ Default I2C lcd display initialization
+*/
 static void lcd_init(void){
     lcd_send_nibble(LCD_CMD_WAKEUP, LCD_MODE_CMD);
     usleep_range(5000, 6000);
@@ -134,6 +144,9 @@ static void lcd_init(void){
     usleep_range(2000, 3000);
 }
 
+/*
+ Clears lcd screen
+*/
 static void lcd_clear(void)
 {	
 	if (!lcd_client) return;
@@ -142,6 +155,9 @@ static void lcd_clear(void)
     usleep_range(2000, 3000);
 }
 
+/*
+ Prints provided data to a single lcd row
+*/
 static void lcd_write_line(char *data, size_t row) {
     size_t i;
     unsigned char row_address;
@@ -174,6 +190,9 @@ static void lcd_write_line(char *data, size_t row) {
     }
 }
 
+/*
+ Fills whole screen page with provided data
+*/
 static void lcd_page_write(char *data, int size)
 {
 	int i = 0;
@@ -207,7 +226,7 @@ static void lcd_work_handler(struct work_struct *work)
 	lcd_clear();
     lcd_page_write(data_buffer + (current_page * lcd_page_size), lcd_page_size);
 
-    if (blink_interval > 0) {
+	if (blink_interval > 0 && pages > 1) {
         schedule_delayed_work(dwork, msecs_to_jiffies(blink_interval * 1000));
     }
 
@@ -226,11 +245,16 @@ static void set_interval(int val)
     lcd_info("Setting interval to %d seconds\n", blink_interval);
 }
 
+/*	
+ Writes provided data string
+ into lcd's screen. If provided data
+ is to large for set screen size,
+ whole string is split into pages
+ and put on global lcd data buffer
+*/	
 static void lcd_write(char *data, int size)
 {
 	if (size <= 0 || size >= MAX_USER_INPUT-1) return;
-
-	cancel_delayed_work_sync(&lcd_work);
 
 	memset(data_buffer,0,sizeof(data_buffer));
 	memcpy(data_buffer, data, size);
@@ -264,10 +288,15 @@ static ssize_t lcd_cols_store(struct device *dev, struct device_attribute *attr,
     lcd_page_size = lcd_cols * lcd_rows;
     
     lcd_clear();
-    memset(data_buffer, 0, sizeof(data_buffer));
-    pages = 0;
+    //memset(data_buffer, 0, sizeof(data_buffer));
+    //pages = 0;
+	pages = ((strlen(data_buffer) + (lcd_page_size - 1))/ lcd_page_size);
     current_page = 0;
     mutex_unlock(&state_mutex);
+
+	if (blink_interval > 0 && pages > 1) {
+    schedule_delayed_work(&lcd_work, msecs_to_jiffies(blink_interval * 1000));
+    }
 
     lcd_info("Columns set to %d\n", lcd_cols);
     return count;
@@ -289,10 +318,15 @@ static ssize_t lcd_rows_store(struct device *dev, struct device_attribute *attr,
     lcd_page_size = lcd_cols * lcd_rows;
     
     lcd_clear();
-    memset(data_buffer, 0, sizeof(data_buffer));
-    pages = 0;
+    //memset(data_buffer, 0, sizeof(data_buffer));
+    //pages = 0;
+	pages = ((strlen(data_buffer) + (lcd_page_size - 1))/ lcd_page_size);
     current_page = 0;
     mutex_unlock(&state_mutex);
+
+	if (blink_interval > 0 && pages > 1) {
+    schedule_delayed_work(&lcd_work, msecs_to_jiffies(blink_interval * 1000));
+    }
 
     lcd_info("Rows set to %d\n", lcd_rows);
     return count;
@@ -320,10 +354,7 @@ static ssize_t write(struct file *file, const char __user *buf, size_t count,
 	
 	cancel_delayed_work_sync(&lcd_work);
 
-	if (mutex_lock_interruptible(&state_mutex)) {
-        retval = -ERESTARTSYS;
-        goto free_kbuf;
-    }
+	mutex_lock(&state_mutex);
 		
 	if (strncmp(kbuf, "data:", 5) == 0) {
         char *message = kbuf + 5;
@@ -366,10 +397,9 @@ static ssize_t write(struct file *file, const char __user *buf, size_t count,
 
 unlock:
 	mutex_unlock(&state_mutex);
-	if (blink_interval > 0) {
+	if (blink_interval > 0 && pages > 1) {
     schedule_delayed_work(&lcd_work, msecs_to_jiffies(blink_interval * 1000));
     }
-free_kbuf:
     kfree(kbuf);
     return retval;
 }
@@ -392,6 +422,8 @@ static int probe(struct i2c_client *client, const struct i2c_device_id *id)
 
 	cdev_init(&my_cdev, &fops);
 	my_cdev.owner = THIS_MODULE;
+
+	lcd_client = client;
 
 	status = cdev_add(&my_cdev, dev_nr, 1);
 	if (status) {
@@ -420,8 +452,6 @@ static int probe(struct i2c_client *client, const struct i2c_device_id *id)
         goto delete_sysfs_files;
     }
 
-	lcd_client = client;
-
 	dev_info(dev, "Driver loaded successfully (Major %d)\n",
 		 MAJOR(dev_nr));
 	
@@ -440,6 +470,7 @@ delete_class:
 delete_cdev:
 	cdev_del(&my_cdev);
 free_devnr:
+	lcd_client = NULL;
 	unregister_chrdev_region(dev_nr, 1);
 	return status;
 }
@@ -447,8 +478,8 @@ free_devnr:
 static int remove(struct i2c_client *client)
 {
 	lcd_info("Remove called\n");
-	lcd_clear();
 	cancel_delayed_work_sync(&lcd_work);
+	lcd_clear();
 
 	device_remove_file(lcd_device_node, &dev_attr_lcd_cols);
     device_remove_file(lcd_device_node, &dev_attr_lcd_rows);
