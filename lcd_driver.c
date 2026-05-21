@@ -1,3 +1,11 @@
+#define LCD_DEBUG 0
+
+#if LCD_DEBUG
+    #define lcd_info(fmt, ...) pr_info("LCD_DRIVER: " fmt, ##__VA_ARGS__)
+#else
+    #define lcd_info(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
+#endif
+
 #include <linux/module.h>
 #include <linux/i2c.h>
 #include <linux/fs.h>
@@ -31,11 +39,15 @@
 #define LCD_CMD_FUNC_SET    0x28 // Function set: 4-bit mode, 2 lines, 5x8 font
 #define LCD_CMD_WAKEUP      0x30 // Initialization wake-up command
 
-#define LCD_COLS 16
-#define LCD_ROWS 2 
 #define MAX_USER_INPUT 500
 
-static const int LCD_PAGE_SIZE = LCD_ROWS*LCD_COLS;
+#define MAX_LCD_COLS 20
+#define MAX_LCD_ROWS 4
+
+static int lcd_cols = 20;
+static int lcd_rows = 4;
+static int lcd_page_size = 80;
+static struct device *lcd_device_node;
 
 static unsigned char backlight;
 static int blink_interval = 1;
@@ -57,7 +69,7 @@ static void lcd_backlight_on(void){
     int ret;
 	backlight = LCD_BACKLIGHT_ON;
 
-    pr_info("LCD_DRIVER: backlight turning on\n");
+    lcd_info("backlight turning on\n");
     if (lcd_client) {
         ret = i2c_master_send(lcd_client, &data, 1);
         if (ret < 0)
@@ -70,7 +82,7 @@ static void lcd_backlight_off(void){
     int ret;
 	backlight = LCD_BACKLIGHT_OFF;
 
-    pr_info("LCD_DRIVER: backlight turning off\n");
+    lcd_info("backlight turning off\n");
     if (lcd_client) {
         ret = i2c_master_send(lcd_client, &data, 1);
         if (ret < 0)
@@ -125,7 +137,7 @@ static void lcd_init(void){
 static void lcd_clear(void)
 {	
 	if (!lcd_client) return;
-    pr_info("LCD_DRIVER: Clearing display\n");
+    lcd_info("Clearing display\n");
     lcd_send_byte(LCD_CMD_CLEAR, LCD_MODE_CMD);
     usleep_range(2000, 3000);
 }
@@ -135,7 +147,7 @@ static void lcd_write_line(char *data, size_t row) {
     unsigned char row_address;
 
     if (!lcd_client || !data) return;
-    if (row >= LCD_ROWS) return;
+    if (row >= lcd_rows) return;
 
     switch (row) {
         case 0:
@@ -156,7 +168,7 @@ static void lcd_write_line(char *data, size_t row) {
 
     lcd_send_byte(row_address, LCD_MODE_CMD);
 
-    for (i = 0; i < LCD_COLS; i++) {
+    for (i = 0; i < lcd_cols; i++) {
         if (data[i] == '\0') break;
         lcd_send_byte(data[i], LCD_MODE_DATA);
     }
@@ -165,16 +177,17 @@ static void lcd_write_line(char *data, size_t row) {
 static void lcd_page_write(char *data, int size)
 {
 	int i = 0;
-	char buf[LCD_COLS +1];
+	int copy_size = 0;
+	char buf[MAX_LCD_COLS +1];
 
 	if (!lcd_client || !data) return;
 
-	while(i < LCD_ROWS && size > 0){
-		memcpy(buf, data + i*LCD_COLS, LCD_COLS);
-		buf[LCD_COLS] = '\0';
+	while(i < lcd_rows && size > 0){
+		copy_size = (size < lcd_cols) ? size : lcd_cols;
+        memcpy(buf, data + i * lcd_cols, copy_size);
+		buf[copy_size] = '\0';
 		lcd_write_line(buf, i);
-		pr_info("debug:%s\n", buf);
-		size -= LCD_COLS;
+		size -= copy_size;
 		i++;
 	}
 }
@@ -192,7 +205,7 @@ static void lcd_work_handler(struct work_struct *work)
 	}
 
 	lcd_clear();
-    lcd_page_write(data_buffer + (current_page * LCD_PAGE_SIZE), LCD_PAGE_SIZE);
+    lcd_page_write(data_buffer + (current_page * lcd_page_size), lcd_page_size);
 
     if (blink_interval > 0) {
         schedule_delayed_work(dwork, msecs_to_jiffies(blink_interval * 1000));
@@ -206,12 +219,12 @@ static void set_interval(int val)
     if (val == 0) {
         cancel_delayed_work_sync(&lcd_work);
         blink_interval = 0;
-        pr_info("LCD_DRIVER: Resetting page changing interval\n");
+        lcd_info("Resetting page changing interval\n");
         return;
     }
     
     blink_interval = val;
-    pr_info("LCD_DRIVER: Setting interval to %d seconds\n", blink_interval);
+    lcd_info("Setting interval to %d seconds\n", blink_interval);
 
     cancel_delayed_work_sync(&lcd_work);
     schedule_delayed_work(&lcd_work, msecs_to_jiffies(blink_interval * 1000));
@@ -231,17 +244,67 @@ static void lcd_write(char *data, int size)
 	lcd_clear();
 	current_page = 0;
 
-	if (size <= LCD_PAGE_SIZE){
+	if (size <= lcd_page_size){
 		lcd_page_write(data, size);
 		pages = 1;
 	} else {
-		pages = ((size + (LCD_PAGE_SIZE - 1))/ LCD_PAGE_SIZE);
+		pages = ((size + (lcd_page_size - 1))/ lcd_page_size);
 		lcd_page_write(data, size);
 		if (blink_interval > 0) {
         schedule_delayed_work(&lcd_work, msecs_to_jiffies(blink_interval * 1000));
     	}
 	}
 }
+
+static ssize_t lcd_cols_show(struct device *dev, struct device_attribute *attr, char *buf) {
+    return sysfs_emit(buf, "%d\n", lcd_cols);
+}
+
+static ssize_t lcd_cols_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
+    int val;
+    if (kstrtoint(buf, 10, &val) < 0 || val <= 0 || val > MAX_LCD_COLS)
+        return -EINVAL;
+
+    mutex_lock(&state_mutex);
+    lcd_cols = val;
+    lcd_page_size = lcd_cols * lcd_rows;
+    
+    cancel_delayed_work_sync(&lcd_work);
+    lcd_clear();
+    memset(data_buffer, 0, sizeof(data_buffer));
+    pages = 0;
+    current_page = 0;
+    mutex_unlock(&state_mutex);
+
+    lcd_info("Columns set to %d\n", lcd_cols);
+    return count;
+}
+static DEVICE_ATTR_RW(lcd_cols);
+
+static ssize_t lcd_rows_show(struct device *dev, struct device_attribute *attr, char *buf) {
+    return sysfs_emit(buf, "%d\n", lcd_rows);
+}
+
+static ssize_t lcd_rows_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
+    int val;
+    if (kstrtoint(buf, 10, &val) < 0 || val <= 0 || val > MAX_LCD_ROWS) 
+        return -EINVAL;
+
+    mutex_lock(&state_mutex);
+    lcd_rows = val;
+    lcd_page_size = lcd_cols * lcd_rows;
+    
+    cancel_delayed_work_sync(&lcd_work);
+    lcd_clear();
+    memset(data_buffer, 0, sizeof(data_buffer));
+    pages = 0;
+    current_page = 0;
+    mutex_unlock(&state_mutex);
+
+    lcd_info("Rows set to %d\n", lcd_rows);
+    return count;
+}
+static DEVICE_ATTR_RW(lcd_rows);
 
 static ssize_t write(struct file *file, const char __user *buf, size_t count,
 		     loff_t *ppos)
@@ -250,7 +313,7 @@ static ssize_t write(struct file *file, const char __user *buf, size_t count,
 	int val;
 	ssize_t retval = count;
 
-	pr_info("LCD_DRIVER: Write called\n");
+	lcd_info("Write called\n");
 
 	if (count == 0) return 0;
 
@@ -297,7 +360,7 @@ static ssize_t write(struct file *file, const char __user *buf, size_t count,
 			goto unlock;
 		}
 		lcd_clear();
-		lcd_page_write(data_buffer + val*LCD_PAGE_SIZE, LCD_PAGE_SIZE);
+		lcd_page_write(data_buffer + val*lcd_page_size, lcd_page_size);
 		current_page = val;
 	} else {
 		retval = -EINVAL;
@@ -314,17 +377,11 @@ static const struct file_operations fops = { .owner = THIS_MODULE,
 static int probe(struct i2c_client *client, const struct i2c_device_id *id)
 {
 	struct device *dev = &client->dev;
-	struct device *dev_ret;
 	int status = 0;
 
-	pr_info("LCD_DRIVER: Probe called\n");
+	lcd_info("Probe called\n");
 
-#ifdef STATIC_DEVNR
-	dev_nr = STATIC_DEVNR;
-	status = register_chrdev_region(dev_nr, MINORMASK + 1, "lcd");
-#else
 	status = alloc_chrdev_region(&dev_nr, 0, 1, "lcd");
-#endif
 	if (status) {
 		pr_err("LCD_DRIVER - Error reserving the region of device numbers\n");
 		return status;
@@ -339,19 +396,27 @@ static int probe(struct i2c_client *client, const struct i2c_device_id *id)
 		goto free_devnr;
 	}
 
-	my_class = class_create(THIS_MODULE, "lcd_class");
+	my_class = class_create(THIS_MODULE, "lcd");
 	if (IS_ERR(my_class)) {
 		pr_err("LCD_DRIVER - Could not create class my_class\n");
 		status = -ENOMEM;
 		goto delete_cdev;
 	}
 
-	dev_ret = device_create(my_class, dev, dev_nr, NULL, "lcd");
-	if (IS_ERR(dev_ret)) {
-		pr_err("LCD_DRIVER - Could not create device node\n");
-		status = PTR_ERR(dev_ret);
-		goto delete_class;
-	}
+	lcd_device_node = device_create(my_class, dev, dev_nr, NULL, "lcd");
+    if (IS_ERR(lcd_device_node)) {
+        pr_err("LCD_DRIVER - Could not create device node\n");
+        status = PTR_ERR(lcd_device_node);
+        goto delete_class;
+    }
+
+    if (device_create_file(lcd_device_node, &dev_attr_lcd_cols) ||
+        device_create_file(lcd_device_node, &dev_attr_lcd_rows)) {
+        pr_err("LCD_DRIVER - Failed to create sysfs attributes\n");
+        device_destroy(my_class, dev_nr);
+        status = -EFAULT;
+        goto delete_sysfs_files;
+    }
 
 	lcd_client = client;
 
@@ -360,13 +425,13 @@ static int probe(struct i2c_client *client, const struct i2c_device_id *id)
 	
 	lcd_init();
 	lcd_backlight_on();
-	//lcd_write_line("hello jaj", 0);
-	//lcd_write_line("       rold", 1);
 
 	INIT_DELAYED_WORK(&lcd_work, lcd_work_handler);
 
 	return 0;
-
+delete_sysfs_files:
+	device_remove_file(lcd_device_node, &dev_attr_lcd_cols);
+    device_remove_file(lcd_device_node, &dev_attr_lcd_rows);
 delete_class:
 	class_destroy(my_class);
 delete_cdev:
@@ -378,9 +443,13 @@ free_devnr:
 
 static int remove(struct i2c_client *client)
 {
-	pr_info("LCD_DRIVER: Remove called\n");
-	lcd_backlight_off();
+	lcd_info("Remove called\n");
+	lcd_clear();
 	cancel_delayed_work_sync(&lcd_work);
+
+	device_remove_file(lcd_device_node, &dev_attr_lcd_cols);
+    device_remove_file(lcd_device_node, &dev_attr_lcd_rows);
+
 	device_destroy(my_class, dev_nr);
 	class_destroy(my_class);
 	cdev_del(&my_cdev);
