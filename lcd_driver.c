@@ -18,6 +18,11 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 
+#define MAX_USER_INPUT 500
+
+#define MAX_LCD_COLS 20
+#define MAX_LCD_ROWS 4
+
 #define LCD_BACKLIGHT_ON  0x08   //Backlight on
 #define LCD_BACKLIGHT_OFF 0x00   //Backlight off
 
@@ -41,10 +46,18 @@
 #define LCD_CMD_FUNC_SET    0x28 // Function set: 4-bit mode, 2 lines, 5x8 font
 #define LCD_CMD_WAKEUP      0x30 // Initialization wake-up command
 
-#define MAX_USER_INPUT 500
+#define LCD_CMD_CGRAM_ADDR 	0x40
 
-#define MAX_LCD_COLS 20
-#define MAX_LCD_ROWS 4
+static const unsigned char lt_chars[8][8] = {
+    {0x00, 0x0E, 0x11, 0x1F, 0x11, 0x11, 0x01, 0x02}, // ą
+    {0x0A, 0x04, 0x0E, 0x10, 0x10, 0x11, 0x0E, 0x00}, // č
+    {0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E, 0x02, 0x01}, // ę
+    {0x04, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E, 0x00}, // ė
+    {0x0A, 0x04, 0x0E, 0x10, 0x0E, 0x01, 0x1E, 0x00}, // š
+    {0x00, 0x11, 0x11, 0x11, 0x13, 0x0D, 0x02, 0x01}, // ų
+    {0x0E, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D, 0x00}, // ū
+    {0x0A, 0x04, 0x1F, 0x02, 0x04, 0x08, 0x1F, 0x00}  // ž
+};
 
 static int lcd_cols = 20;
 static int lcd_rows = 4;
@@ -65,6 +78,36 @@ static struct class *my_class = NULL;
 static struct i2c_client *lcd_client;
 
 static DEFINE_MUTEX(state_mutex);
+
+static int translate_utf8_lt(char *dest, const char *src, int src_len) {
+    int i = 0, j = 0;
+    
+    while (i < src_len && src[i] != '\0') {
+        unsigned char c1 = src[i];
+        
+        if (i + 1 < src_len) {
+            unsigned char c2 = src[i + 1];
+            
+            if (c1 == 0xC4) {
+                if (c2 == 0x85 || c2 == 0x84) { dest[j++] = 0x08; i += 2; continue; } // ą
+                if (c2 == 0x8D || c2 == 0x8C) { dest[j++] = 0x09; i += 2; continue; } // č
+                if (c2 == 0x99 || c2 == 0x98) { dest[j++] = 0x0A; i += 2; continue; } // ę
+                if (c2 == 0x97 || c2 == 0x96) { dest[j++] = 0x0B; i += 2; continue; } // ė
+                if (c2 == 0xAF)               { dest[j++] = 'i';  i += 2; continue; } // į
+                if (c2 == 0xAE)               { dest[j++] = 'I';  i += 2; continue; } // Į
+            } else if (c1 == 0xC5) {
+                if (c2 == 0xA1 || c2 == 0xA0) { dest[j++] = 0x0C; i += 2; continue; } // š
+                if (c2 == 0xB3 || c2 == 0xB2) { dest[j++] = 0x0D; i += 2; continue; } // ų
+                if (c2 == 0xAB || c2 == 0xAA) { dest[j++] = 0x0E; i += 2; continue; } // ū
+                if (c2 == 0xBE || c2 == 0xBD) { dest[j++] = 0x0F; i += 2; continue; } // ž
+            }
+        }
+        dest[j++] = src[i++];
+    }
+    
+    dest[j] = '\0';
+    return j;
+}
 
 static void lcd_backlight_on(void){
 	char data = LCD_BACKLIGHT_ON;
@@ -95,7 +138,7 @@ static void lcd_backlight_off(void){
 /*
  Sends 4bit data packet to lcd
 */
-static void lcd_send_nibble(unsigned char nibble, unsigned char mode)
+static int lcd_send_nibble(unsigned char nibble, unsigned char mode)
 {
     unsigned char pin_state = nibble | mode | backlight; 
     unsigned char pulse_high = pin_state | LCD_PIN_EN;
@@ -103,45 +146,69 @@ static void lcd_send_nibble(unsigned char nibble, unsigned char mode)
 
 	int ret;
 
-	if (!lcd_client) return;
+	if (!lcd_client) return -1;
 
 	ret = i2c_master_send(lcd_client, &pulse_high, 1);
 	if (ret < 0){
 		pr_err_ratelimited("LCD_DRIVER: Failed to send I2C command\n");
+		return -1;
 	}
     udelay(1);
     
 	ret = i2c_master_send(lcd_client, &pulse_low, 1);
 	if (ret < 0){
 		pr_err_ratelimited("LCD_DRIVER: Failed to send I2C command\n");
+		return -1;
 	}
     usleep_range(50, 100);
+	return 0;
 }
 
 /*
  Sends single character to lcd
 */
-static void lcd_send_byte(unsigned char val, unsigned char mode) {
-    lcd_send_nibble(val & 0xF0, mode);
-    lcd_send_nibble((val << 4) & 0xF0, mode);
+static int lcd_send_byte(unsigned char val, unsigned char mode) {
+	int err = 0;
+    err += lcd_send_nibble(val & 0xF0, mode);
+    err += lcd_send_nibble((val << 4) & 0xF0, mode);
+	return err;
+}
+
+static void lcd_load_custom_chars(void) {
+    int i, j;
+    
+    lcd_send_byte(LCD_CMD_CGRAM_ADDR, LCD_MODE_CMD);
+    
+    for (i = 0; i < 8; i++) {
+        for (j = 0; j < 8; j++) {
+            lcd_send_byte(lt_chars[i][j], LCD_MODE_DATA);
+        }
+    }
+    
+    lcd_send_byte(LCD_CMD_RETURN_HOME, LCD_MODE_CMD);
+    usleep_range(2000, 3000);
 }
 
 /*
  Default I2C lcd display initialization
 */
-static void lcd_init(void){
-    lcd_send_nibble(LCD_CMD_WAKEUP, LCD_MODE_CMD);
+static int lcd_init(void){
+	int err = 0;
+    err += lcd_send_nibble(LCD_CMD_WAKEUP, LCD_MODE_CMD);
     usleep_range(5000, 6000);
-    lcd_send_nibble(LCD_CMD_WAKEUP, LCD_MODE_CMD);
+    err += lcd_send_nibble(LCD_CMD_WAKEUP, LCD_MODE_CMD);
     usleep_range(200, 300);
-    lcd_send_nibble(LCD_CMD_WAKEUP, LCD_MODE_CMD);
-    lcd_send_nibble(LCD_CMD_4BIT_MODE, LCD_MODE_CMD);
-
-    lcd_send_byte(LCD_CMD_FUNC_SET, LCD_MODE_CMD);
-    lcd_send_byte(LCD_CMD_DISPLAY_ON, LCD_MODE_CMD);
-    lcd_send_byte(LCD_CMD_ENTRY_MODE, LCD_MODE_CMD);
-    lcd_send_byte(LCD_CMD_CLEAR, LCD_MODE_CMD);
+    err += lcd_send_nibble(LCD_CMD_WAKEUP, LCD_MODE_CMD);
+    err += lcd_send_nibble(LCD_CMD_4BIT_MODE, LCD_MODE_CMD);
+    err += lcd_send_byte(LCD_CMD_FUNC_SET, LCD_MODE_CMD);
+    err += lcd_send_byte(LCD_CMD_DISPLAY_ON, LCD_MODE_CMD);
+    err += lcd_send_byte(LCD_CMD_ENTRY_MODE, LCD_MODE_CMD);
+    err += lcd_send_byte(LCD_CMD_CLEAR, LCD_MODE_CMD);
     usleep_range(2000, 3000);
+
+	lcd_load_custom_chars();
+
+	return err;
 }
 
 /*
@@ -257,19 +324,18 @@ static void lcd_write(char *data, int size)
 	if (size <= 0 || size >= MAX_USER_INPUT-1) return;
 
 	memset(data_buffer,0,sizeof(data_buffer));
-	memcpy(data_buffer, data, size);
 
-	data_buffer[size] = '\0';
+	size = translate_utf8_lt(data_buffer, data, size);
 
 	lcd_clear();
 	current_page = 0;
 
 	if (size <= lcd_page_size){
-		lcd_page_write(data, size);
+		lcd_page_write(data_buffer, size);
 		pages = 1;
 	} else {
 		pages = ((size + (lcd_page_size - 1))/ lcd_page_size);
-		lcd_page_write(data, size);
+		lcd_page_write(data_buffer, size);
 	}
 }
 
@@ -299,6 +365,7 @@ static ssize_t lcd_cols_store(struct device *dev, struct device_attribute *attr,
     lcd_info("Columns set to %d\n", lcd_cols);
     return count;
 }
+
 static DEVICE_ATTR_RW(lcd_cols);
 
 static ssize_t lcd_rows_show(struct device *dev, struct device_attribute *attr, char *buf) {
@@ -327,6 +394,7 @@ static ssize_t lcd_rows_store(struct device *dev, struct device_attribute *attr,
     lcd_info("Rows set to %d\n", lcd_rows);
     return count;
 }
+
 static DEVICE_ATTR_RW(lcd_rows);
 
 static ssize_t write(struct file *file, const char __user *buf, size_t count,
@@ -409,7 +477,6 @@ static int probe(struct i2c_client *client, const struct i2c_device_id *id)
 	int status = 0;
 
 	lcd_info("Probe called\n");
-
 	status = alloc_chrdev_region(&dev_nr, 0, 1, "lcd");
 	if (status) {
 		pr_err("LCD_DRIVER - Error reserving the region of device numbers\n");
@@ -420,6 +487,14 @@ static int probe(struct i2c_client *client, const struct i2c_device_id *id)
 	my_cdev.owner = THIS_MODULE;
 
 	lcd_client = client;
+
+	status = lcd_init();
+	if (status) {
+		pr_err("LCD_DRIVER - I2C device not available\n");
+		goto free_devnr;
+	}
+
+	lcd_backlight_on();
 
 	status = cdev_add(&my_cdev, dev_nr, 1);
 	if (status) {
@@ -450,9 +525,6 @@ static int probe(struct i2c_client *client, const struct i2c_device_id *id)
 
 	dev_info(dev, "Driver loaded successfully (Major %d)\n",
 		 MAJOR(dev_nr));
-	
-	lcd_init();
-	lcd_backlight_on();
 
 	INIT_DELAYED_WORK(&lcd_work, lcd_work_handler);
 
