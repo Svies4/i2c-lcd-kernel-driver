@@ -13,7 +13,7 @@
 #include <linux/of.h>
 #include <linux/mutex.h>
 #include <linux/delay.h>
-#include <linux/timer.h>
+#include <linux/workqueue.h>
 #include <linux/jiffies.h>
 
 #define LCD_BACKLIGHT_ON  0x08   //Backlight on
@@ -217,7 +217,6 @@ static void lcd_work_handler(struct work_struct *work)
 static void set_interval(int val)
 {
     if (val == 0) {
-        cancel_delayed_work_sync(&lcd_work);
         blink_interval = 0;
         lcd_info("Resetting page changing interval\n");
         return;
@@ -225,9 +224,6 @@ static void set_interval(int val)
     
     blink_interval = val;
     lcd_info("Setting interval to %d seconds\n", blink_interval);
-
-    cancel_delayed_work_sync(&lcd_work);
-    schedule_delayed_work(&lcd_work, msecs_to_jiffies(blink_interval * 1000));
 }
 
 static void lcd_write(char *data, int size)
@@ -250,9 +246,6 @@ static void lcd_write(char *data, int size)
 	} else {
 		pages = ((size + (lcd_page_size - 1))/ lcd_page_size);
 		lcd_page_write(data, size);
-		if (blink_interval > 0) {
-        schedule_delayed_work(&lcd_work, msecs_to_jiffies(blink_interval * 1000));
-    	}
 	}
 }
 
@@ -309,23 +302,28 @@ static DEVICE_ATTR_RW(lcd_rows);
 static ssize_t write(struct file *file, const char __user *buf, size_t count,
 		     loff_t *ppos)
 {
-	char kbuf[MAX_USER_INPUT];
-	int val;
-	ssize_t retval = count;
+	char *kbuf;
+    int val;
+    ssize_t retval = count;
 
 	lcd_info("Write called\n");
 
 	if (count == 0) return 0;
 
-	if (count >= sizeof(kbuf)) return -EINVAL;
+	if (count >= MAX_USER_INPUT) return -EINVAL;
 
-	if (copy_from_user(kbuf, buf, count)) return -EFAULT;
-	kbuf[count] = '\0';
+	kbuf = memdup_user_nul(buf, count);
+    if (IS_ERR(kbuf)) return PTR_ERR(kbuf);
 
 	if (count > 0 && kbuf[count - 1] == '\n')
 		kbuf[count - 1] = '\0';
+	
+	cancel_delayed_work_sync(&lcd_work);
 
-	if (mutex_lock_interruptible(&state_mutex)) return -ERESTARTSYS;
+	if (mutex_lock_interruptible(&state_mutex)) {
+        retval = -ERESTARTSYS;
+        goto free_kbuf;
+    }
 		
 	if (strncmp(kbuf, "data:", 5) == 0) {
         char *message = kbuf + 5;
@@ -368,7 +366,12 @@ static ssize_t write(struct file *file, const char __user *buf, size_t count,
 
 unlock:
 	mutex_unlock(&state_mutex);
-	return retval;
+	if (blink_interval > 0) {
+    schedule_delayed_work(&lcd_work, msecs_to_jiffies(blink_interval * 1000));
+    }
+free_kbuf:
+    kfree(kbuf);
+    return retval;
 }
 
 static const struct file_operations fops = { .owner = THIS_MODULE,
